@@ -18,7 +18,9 @@ struct HdmiDisplay {
     std::string connector;
     std::string mfg;
     std::string model;
-    std::string serial;
+    std::string serial;       /* EDID monitor serial string (descriptor 0xFF) */
+    uint16_t product_code = 0; /* EDID product code */
+    uint32_t edid_serial = 0;  /* EDID numeric serial (bytes 12–15) */
     uint8_t edid[128]{};
     bool edid_ok = false;
     bool ddc_ok = false;
@@ -28,6 +30,8 @@ struct HdmiDisplay {
     bool open();
     void close();
     std::string label() const;
+    /* Stable cache key: serial → EDID serial → vendor/product(+model). */
+    std::string device_id() const;
 };
 
 /* Filesystem-only candidate (no I2C I/O). */
@@ -44,8 +48,11 @@ class DisplayList {
 
     /* Fast path: DRM/sysfs + /dev names only. */
     static std::vector<I2cCandidate> enumerate_candidates(const std::string& filter_dev = {});
-    /* Slow path: EDID + DDC detect + capabilities (safe off UI thread). */
-    static bool probe_candidate(const I2cCandidate& c, HdmiDisplay& out);
+    /* Slow path: EDID + DDC detect + capabilities (safe off UI thread).
+       If cache provides caps for this monitor, skip the slow capabilities()
+       round-trip. */
+    static bool probe_candidate(const I2cCandidate& c, HdmiDisplay& out,
+                                class DeviceCache* cache = nullptr);
 
     void adopt(HdmiDisplay&& d);
     size_t size() const { return items_.size(); }

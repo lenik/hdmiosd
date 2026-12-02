@@ -6,6 +6,7 @@
 
 #include "osd_frame.hpp"
 
+#include "device_cache.hpp"
 #include "osd_draw.hpp"
 
 #include "config.h"
@@ -38,6 +39,7 @@ OsdFrame::OsdFrame(DisplayList* list, Settings* settings, const std::string& dev
               wxBORDER_NONE | wxSTAY_ON_TOP),
       list_(list), settings_(settings), device_filter_(device_filter),
       alive_(std::make_shared<std::atomic<bool>>(true)) {
+    device_cache_.load();
     SetBackgroundStyle(wxBG_STYLE_PAINT);
     /* Keep the WM from collapsing an unrealized borderless frame to 1×1. */
     SetMinClientSize(wxSize(320, 240));
@@ -253,6 +255,86 @@ void OsdFrame::cancel_background() {
     alive_ = std::make_shared<std::atomic<bool>>(true);
 }
 
+static void fill_discrete_choices(const HdmiDisplay& d, const VcpFeature& feat, OsdItem& it,
+                                  uint16_t color_temp_step) {
+    const bool color_temp_req = (feat.code == 0x0c && feat.nchoices > 0);
+    if (!color_temp_req && d.caps.nvalues[feat.code] > 0) {
+        for (size_t i = 0; i < d.caps.nvalues[feat.code]; i++) {
+            uint16_t val = d.caps.values[feat.code][i];
+            it.choices.push_back(val);
+            const char* lab = nullptr;
+            for (size_t j = 0; j < feat.nchoices; j++) {
+                if (feat.choices[j].value == val) {
+                    lab = feat.choices[j].label;
+                    break;
+                }
+            }
+            char fb[32];
+            if (!lab) {
+                snprintf(fb, sizeof(fb), "0x%02X", val);
+                lab = fb;
+            }
+            it.choice_labels.push_back(lab);
+        }
+    } else if (feat.nchoices) {
+        for (size_t i = 0; i < feat.nchoices; i++) {
+            it.choices.push_back(feat.choices[i].value);
+            it.choice_labels.push_back(feat.choices[i].label);
+        }
+    }
+    bool have_cur = false;
+    for (uint16_t c : it.choices) {
+        if (c == it.current) {
+            have_cur = true;
+            break;
+        }
+    }
+    if (!have_cur) {
+        char fb[40];
+        const char* lab =
+            feat.code == 0x0c
+                ? vcp_color_temp_mode_label(it.current, color_temp_step, fb, sizeof(fb))
+                : (snprintf(fb, sizeof(fb), "0x%02X", it.current), fb);
+        it.choices.push_back(it.current);
+        it.choice_labels.push_back(lab);
+    }
+    it.choice_idx = 0;
+    for (size_t i = 0; i < it.choices.size(); i++) {
+        if (it.choices[i] == it.current) {
+            it.choice_idx = (int)i;
+            break;
+        }
+    }
+}
+
+bool OsdFrame::make_item_from_cache(const HdmiDisplay& d, const VcpFeature& feat,
+                                    const CachedVcp& cached, OsdItem& it) {
+    int s = vcp_caps_supports(d.caps, feat.code);
+    if (s == 0) {
+        return false;
+    }
+    it = {};
+    it.feat = &feat;
+    it.code = feat.code;
+    it.kind = feat.kind;
+    if (feat.description) {
+        it.description = feat.description;
+    }
+    if (feat.kind == VcpKind::Button) {
+        return true;
+    }
+    if (!cached.valid) {
+        return false;
+    }
+    it.current = cached.current;
+    it.max = cached.max ? cached.max : 100;
+    it.baseline = it.current;
+    if (feat.kind == VcpKind::Discrete) {
+        fill_discrete_choices(d, feat, it, color_temp_step_);
+    }
+    return true;
+}
+
 bool OsdFrame::make_item_from_feat(HdmiDisplay& d, const VcpFeature& feat, OsdItem& it) {
     int s = vcp_caps_supports(d.caps, feat.code);
     if (s == 0) {
@@ -279,56 +361,69 @@ bool OsdFrame::make_item_from_feat(HdmiDisplay& d, const VcpFeature& feat, OsdIt
     it.max = v.max ? v.max : 100;
     it.baseline = it.current;
     if (feat.kind == VcpKind::Discrete) {
-        const bool color_temp_req = (feat.code == 0x0c && feat.nchoices > 0);
-        if (!color_temp_req && d.caps.nvalues[feat.code] > 0) {
-            for (size_t i = 0; i < d.caps.nvalues[feat.code]; i++) {
-                uint16_t val = d.caps.values[feat.code][i];
-                it.choices.push_back(val);
-                const char* lab = nullptr;
-                for (size_t j = 0; j < feat.nchoices; j++) {
-                    if (feat.choices[j].value == val) {
-                        lab = feat.choices[j].label;
-                        break;
-                    }
-                }
-                char fb[32];
-                if (!lab) {
-                    snprintf(fb, sizeof(fb), "0x%02X", val);
-                    lab = fb;
-                }
-                it.choice_labels.push_back(lab);
-            }
-        } else if (feat.nchoices) {
-            for (size_t i = 0; i < feat.nchoices; i++) {
-                it.choices.push_back(feat.choices[i].value);
-                it.choice_labels.push_back(feat.choices[i].label);
-            }
-        }
-        bool have_cur = false;
-        for (uint16_t c : it.choices) {
-            if (c == it.current) {
-                have_cur = true;
-                break;
-            }
-        }
-        if (!have_cur) {
-            char fb[40];
-            const char* lab =
-                feat.code == 0x0c
-                    ? vcp_color_temp_mode_label(it.current, color_temp_step_, fb, sizeof(fb))
-                    : (snprintf(fb, sizeof(fb), "0x%02X", it.current), fb);
-            it.choices.push_back(it.current);
-            it.choice_labels.push_back(lab);
-        }
-        it.choice_idx = 0;
-        for (size_t i = 0; i < it.choices.size(); i++) {
-            if (it.choices[i] == it.current) {
-                it.choice_idx = (int)i;
-                break;
-            }
-        }
+        fill_discrete_choices(d, feat, it, color_temp_step_);
     }
     return true;
+}
+
+void OsdFrame::cache_vcp(const HdmiDisplay& d, uint8_t code, uint16_t current, uint16_t max) {
+    const std::string id = d.device_id();
+    if (id.empty()) {
+        return;
+    }
+    device_cache_.set_vcp(id, code, current, max);
+}
+
+int OsdFrame::hydrate_from_cache() {
+    if (!list_ || list_->size() == 0) {
+        return 0;
+    }
+    const HdmiDisplay& d = list_->at(current_display_);
+    DeviceCacheEntry ent;
+    if (!device_cache_.get(d.device_id(), ent)) {
+        return 0;
+    }
+    if (ent.color_temp_step) {
+        color_temp_step_ = ent.color_temp_step;
+    }
+    int added = 0;
+    for (const auto& feat : vcp_features()) {
+        OsdItem it;
+        if (feat.kind == VcpKind::Button) {
+            CachedVcp dummy;
+            if (!make_item_from_cache(d, feat, dummy, it)) {
+                continue;
+            }
+        } else {
+            auto vit = ent.vcps.find(feat.code);
+            if (vit == ent.vcps.end() || !vit->second.valid) {
+                continue;
+            }
+            if (!make_item_from_cache(d, feat, vit->second, it)) {
+                continue;
+            }
+        }
+        size_t app_start = items_.size();
+        for (size_t i = 0; i < items_.size(); i++) {
+            if (items_[i].app_id >= 0) {
+                app_start = i;
+                break;
+            }
+        }
+        items_.insert(items_.begin() + (long)app_start, std::move(it));
+        ++added;
+    }
+    if (added) {
+        loginfo_fmt("hydrate: %d controls from cache (id=%s)", added, d.device_id().c_str());
+        rebuild_visible_cats();
+        if (active_item_ < 0) {
+            set_cat_index(cat_index_);
+        }
+        if (canvas_) {
+            canvas_->Refresh(false);
+        }
+    }
+    return added;
 }
 
 void OsdFrame::ui_on_display_found(HdmiDisplay&& d, uint64_t gen) {
@@ -377,7 +472,24 @@ void OsdFrame::ui_on_feature_ready(OsdItem&& it, uint64_t gen) {
     if (!alive_->load() || gen != load_gen_.load()) {
         return;
     }
-    /* Insert device items before trailing App OSD block. */
+    /* Update an already-hydrated row, or insert before trailing Soft OSD block. */
+    for (auto& existing : items_) {
+        if (existing.app_id < 0 && existing.code == it.code) {
+            existing.current = it.current;
+            existing.max = it.max ? it.max : existing.max;
+            existing.baseline = it.baseline;
+            existing.choices = std::move(it.choices);
+            existing.choice_labels = std::move(it.choice_labels);
+            existing.choice_idx = it.choice_idx;
+            existing.description = std::move(it.description);
+            existing.feat = it.feat;
+            existing.kind = it.kind;
+            if (canvas_) {
+                canvas_->Refresh(false);
+            }
+            return;
+        }
+    }
     size_t app_start = items_.size();
     for (size_t i = 0; i < items_.size(); i++) {
         if (items_[i].app_id >= 0) {
@@ -419,7 +531,8 @@ void OsdFrame::start_async_scan() {
     auto alive = alive_;
     std::string filter = device_filter_;
     loginfo("async scan: starting background discovery");
-    worker_ = std::thread([this, alive, gen, filter]() {
+    DeviceCache* cache = &device_cache_;
+    worker_ = std::thread([this, alive, gen, filter, cache]() {
         auto cands = DisplayList::enumerate_candidates(filter);
         size_t found = 0;
         for (size_t i = 0; i < cands.size(); i++) {
@@ -429,7 +542,7 @@ void OsdFrame::start_async_scan() {
             }
             loginfo_fmt("async scan: probe %zu/%zu", i + 1, cands.size());
             HdmiDisplay d;
-            if (!DisplayList::probe_candidate(cands[i], d)) {
+            if (!DisplayList::probe_candidate(cands[i], d, cache)) {
                 continue;
             }
             ++found;
@@ -457,7 +570,7 @@ void OsdFrame::start_async_feature_query() {
         loading_ = false;
         return;
     }
-    /* Keep App OSD; drop previous device items. */
+    /* Keep Soft OSD; drop previous device items. */
     items_.erase(std::remove_if(items_.begin(), items_.end(),
                                 [](const OsdItem& it) { return it.app_id < 0; }),
                  items_.end());
@@ -465,23 +578,45 @@ void OsdFrame::start_async_feature_query() {
         build_app_osd_items();
     }
     rebuild_visible_cats();
-    set_status(_("Reading controls…"));
 
+    const int hydrated = hydrate_from_cache();
     uint64_t gen = load_gen_.load();
-    loading_ = true;
+    /* Cached rows are interactive immediately; live DDC still refreshes them. */
+    loading_ = hydrated <= 0;
+    if (hydrated > 0) {
+        set_status(_("Refreshing controls…"));
+    } else {
+        set_status(_("Reading controls…"));
+    }
     auto alive = alive_;
     int disp = current_display_;
-    std::string path = list_->at(disp).i2c_path;
-    VcpCaps caps = list_->at(disp).caps;
-    loginfo_fmt("async features: reading VCP from %s", path.c_str());
+    HdmiDisplay& src = list_->at(disp);
+    std::string path = src.i2c_path;
+    std::string devid = src.device_id();
+    VcpCaps caps = src.caps;
+    std::string mfg = src.mfg;
+    std::string model = src.model;
+    std::string serial = src.serial;
+    uint16_t product_code = src.product_code;
+    uint32_t edid_serial = src.edid_serial;
+    bool edid_ok = src.edid_ok;
+    loginfo_fmt("async features: reading VCP from %s (id=%s, cached=%d)", path.c_str(),
+                devid.c_str(), hydrated);
 
     if (worker_.joinable()) {
         worker_.detach();
     }
-    worker_ = std::thread([this, alive, gen, path, caps, disp]() mutable {
+    worker_ = std::thread([this, alive, gen, path, caps, devid, mfg, model, serial, product_code,
+                           edid_serial, edid_ok]() mutable {
         HdmiDisplay probe;
         probe.i2c_path = path;
         probe.caps = caps;
+        probe.mfg = mfg;
+        probe.model = model;
+        probe.serial = serial;
+        probe.product_code = product_code;
+        probe.edid_serial = edid_serial;
+        probe.edid_ok = edid_ok;
         if (probe.bus.open(path) != DdcErr::Ok) {
             logwarn_fmt("async features: cannot open %s", path.c_str());
             CallAfter([this, alive, gen]() {
@@ -497,6 +632,7 @@ void OsdFrame::start_async_feature_query() {
         uint16_t step_val = 100;
         if (probe.bus.get_vcp(0x0b, step) == DdcErr::Ok && step.valid && step.current) {
             step_val = step.current;
+            device_cache_.set_color_temp_step(devid, step_val);
         }
         CallAfter([this, alive, gen, step_val]() {
             if (!alive->load() || gen != load_gen_.load()) {
@@ -518,6 +654,9 @@ void OsdFrame::start_async_feature_query() {
                 continue;
             }
             ++added;
+            if (feat.kind != VcpKind::Button) {
+                device_cache_.set_vcp(devid, it.code, it.current, it.max);
+            }
             loginfo_fmt("async features: + 0x%02X %s = %u", feat.code, feat.name,
                         (unsigned)it.current);
             auto* heap = new OsdItem(std::move(it));
@@ -530,6 +669,7 @@ void OsdFrame::start_async_feature_query() {
             });
         }
         probe.bus.close();
+        device_cache_.save();
         loginfo_fmt("async features: done, %d controls", added);
         CallAfter([this, alive, gen]() {
             if (!alive->load() || gen != load_gen_.load()) {
@@ -537,7 +677,6 @@ void OsdFrame::start_async_feature_query() {
             }
             ui_on_features_done(gen);
         });
-        (void)disp;
     });
 }
 
@@ -668,9 +807,14 @@ void OsdFrame::flush_pending() {
         DdcVcpValue v;
         if (d.bus.get_vcp(it.code, v) == DdcErr::Ok && v.valid) {
             it.current = v.current;
+            if (v.max) {
+                it.max = v.max;
+            }
         } else {
             it.current = pending_value_;
         }
+        cache_vcp(d, it.code, it.current, it.max);
+        device_cache_.save();
         char buf[96];
         snprintf(buf, sizeof(buf), "Set 0x%02X = %u", it.code, (unsigned)it.current);
         set_status(buf);
@@ -776,8 +920,10 @@ void OsdFrame::refresh_item_values(const uint8_t* codes, bool all) {
             it.max = v.max ? v.max : it.max;
             it.baseline = it.current;
             it.hist.clear();
+            cache_vcp(d, it.code, it.current, it.max);
         }
     }
+    device_cache_.save();
     canvas_->Refresh(false);
 }
 

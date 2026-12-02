@@ -119,6 +119,7 @@ sources = [
     'src/ddc.cpp',
     'src/vcp.cpp',
     'src/display.cpp',
+    'src/device_cache.cpp',
     'src/settings.cpp',
     'src/icons.cpp',
     'src/theme.cpp',

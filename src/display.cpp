@@ -6,8 +6,11 @@
 
 #include "display.hpp"
 
+#include "device_cache.hpp"
+
 #include <bas/log/uselog.h>
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -89,6 +92,42 @@ std::string HdmiDisplay::label() const {
     return buf;
 }
 
+static std::string sanitize_id_part(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_') {
+            out.push_back((char)c);
+        } else if (c == ' ') {
+            out.push_back('_');
+        }
+    }
+    while (!out.empty() && out.back() == '_') {
+        out.pop_back();
+    }
+    return out.empty() ? "x" : out;
+}
+
+std::string HdmiDisplay::device_id() const {
+    std::string mf = sanitize_id_part(mfg.empty() ? "unk" : mfg);
+    if (!serial.empty()) {
+        return "sn:" + mf + ":" + sanitize_id_part(serial);
+    }
+    if (edid_serial != 0 && edid_serial != 0x01010101u) {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "esn:%s:%u", mf.c_str(), edid_serial);
+        return buf;
+    }
+    if (edid_ok && (product_code != 0 || !model.empty())) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "vp:%s:%u:%s", mf.c_str(), (unsigned)product_code,
+                 sanitize_id_part(model).c_str());
+        return buf;
+    }
+    /* Last resort — unstable across ports, but better than nothing. */
+    return "bus:" + sanitize_id_part(i2c_path);
+}
+
 void DisplayList::clear() {
     for (auto& d : items_) {
         d.close();
@@ -146,7 +185,7 @@ static void fill_drm_from_busno(HdmiDisplay& d) {
     closedir(dir);
 }
 
-bool DisplayList::probe_candidate(const I2cCandidate& c, HdmiDisplay& out) {
+bool DisplayList::probe_candidate(const I2cCandidate& c, HdmiDisplay& out, DeviceCache* cache) {
     out = HdmiDisplay{};
     out.i2c_path = c.i2c_path;
     out.drm_name = c.drm_name;
@@ -172,6 +211,9 @@ bool DisplayList::probe_candidate(const I2cCandidate& c, HdmiDisplay& out) {
     if (out.bus.read_edid(out.edid) == DdcErr::Ok) {
         out.edid_ok = true;
         edid_mfg(out.edid, out.mfg);
+        out.product_code = (uint16_t)(out.edid[10] | (out.edid[11] << 8));
+        out.edid_serial = (uint32_t)out.edid[12] | ((uint32_t)out.edid[13] << 8) |
+                          ((uint32_t)out.edid[14] << 16) | ((uint32_t)out.edid[15] << 24);
         for (int i = 0; i < 4; i++) {
             const uint8_t* desc = &out.edid[54 + i * 18];
             if (desc[0] || desc[1] || desc[2]) {
@@ -183,8 +225,8 @@ bool DisplayList::probe_candidate(const I2cCandidate& c, HdmiDisplay& out) {
                 edid_text(desc, out.serial);
             }
         }
-        loginfo_fmt("probe %s: EDID ok model=%s mfg=%s", c.i2c_path.c_str(),
-                    out.model.c_str(), out.mfg.c_str());
+        loginfo_fmt("probe %s: EDID ok model=%s mfg=%s id=%s", c.i2c_path.c_str(),
+                    out.model.c_str(), out.mfg.c_str(), out.device_id().c_str());
     } else {
         loginfo_fmt("probe %s: EDID failed (continuing)", c.i2c_path.c_str());
     }
@@ -195,13 +237,26 @@ bool DisplayList::probe_candidate(const I2cCandidate& c, HdmiDisplay& out) {
         return false;
     }
     out.ddc_ok = true;
-    loginfo_fmt("probe %s: reading capabilities", c.i2c_path.c_str());
-    std::string caps;
-    if (out.bus.capabilities(caps) > 0) {
-        vcp_caps_parse(out.caps, caps);
-        loginfo_fmt("probe %s: capabilities %zu bytes", c.i2c_path.c_str(), caps.size());
+
+    const std::string id = out.device_id();
+    DeviceCacheEntry cached;
+    if (cache && cache->get(id, cached) && !cached.caps_raw.empty()) {
+        vcp_caps_parse(out.caps, cached.caps_raw);
+        loginfo_fmt("probe %s: using cached capabilities (%zu bytes, id=%s)", c.i2c_path.c_str(),
+                    cached.caps_raw.size(), id.c_str());
     } else {
-        loginfo_fmt("probe %s: capabilities empty/unavailable", c.i2c_path.c_str());
+        loginfo_fmt("probe %s: reading capabilities", c.i2c_path.c_str());
+        std::string caps;
+        if (out.bus.capabilities(caps) > 0) {
+            vcp_caps_parse(out.caps, caps);
+            loginfo_fmt("probe %s: capabilities %zu bytes", c.i2c_path.c_str(), caps.size());
+            if (cache) {
+                cache->set_caps(id, caps);
+                cache->save();
+            }
+        } else {
+            loginfo_fmt("probe %s: capabilities empty/unavailable", c.i2c_path.c_str());
+        }
     }
     out.bus.close();
     loginfo_fmt("probe %s: ok → %s", c.i2c_path.c_str(), out.label().c_str());

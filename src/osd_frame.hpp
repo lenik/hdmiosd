@@ -1,6 +1,7 @@
 #ifndef HDMIOOSD_OSD_FRAME_HPP
 #define HDMIOOSD_OSD_FRAME_HPP
 
+#include "device_cache.hpp"
 #include "display.hpp"
 #include "settings.hpp"
 #include "theme.hpp"
@@ -112,6 +113,7 @@ class OsdFrame : public wxFrame {
   private:
     DisplayList* list_;
     Settings* settings_;
+    DeviceCache device_cache_;
     std::string device_filter_;
     int current_display_ = 0;
     std::vector<OsdItem> items_;
@@ -141,11 +143,16 @@ class OsdFrame : public wxFrame {
     void cancel_background();
     void start_async_scan();
     void start_async_feature_query();
+    /* Populate device items from devices.ini (no I2C). Returns count added. */
+    int hydrate_from_cache();
+    void cache_vcp(const HdmiDisplay& d, uint8_t code, uint16_t current, uint16_t max);
     void ui_on_display_found(HdmiDisplay&& d, uint64_t gen);
     void ui_on_scan_done(uint64_t gen, size_t n);
     void ui_on_feature_ready(OsdItem&& it, uint64_t gen);
     void ui_on_features_done(uint64_t gen);
     bool make_item_from_feat(HdmiDisplay& d, const VcpFeature& feat, OsdItem& it);
+    bool make_item_from_cache(const HdmiDisplay& d, const VcpFeature& feat,
+                              const CachedVcp& cached, OsdItem& it);
 
     wxDECLARE_EVENT_TABLE();
 };
