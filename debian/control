@@ -11,7 +11,10 @@ Package: hdmiosd
 Architecture: any
 Depends:
     ${shlibs:Depends},
-    ${misc:Depends}
+    ${misc:Depends},
+    libbas-c1,
+    libbas-cpp1,
+    libbas-ui1
 Description: On-screen DDC/CI controller for HDMI/DP displays
  hdmiosd discovers DDC/CI-capable monitors over Linux I2C and provides a
  wxWidgets canvas OSD to adjust brightness, contrast, color, and related

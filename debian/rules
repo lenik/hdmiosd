@@ -1,4 +1,23 @@
 #!/usr/bin/make -f
 
+DEB_HOST_MULTIARCH ?= $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
+
+# Prefer Debian-packaged bas over a parallel /usr/local install. Default
+# pkg-config search order puts /usr/local first; linking those .so files
+# adds an RPATH that dpkg-shlibdeps cannot map to packages.
+export PKG_CONFIG_PATH := /usr/lib/$(DEB_HOST_MULTIARCH)/pkgconfig$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
+
 %:
 	dh $@ --buildsystem=meson --builddirectory=debian/build
+
+override_dh_auto_install:
+	dh_auto_install
+	# Drop /usr/local RPATH so the packaged binary resolves Debian bas.
+	if command -v chrpath >/dev/null 2>&1; then \
+		chrpath -d debian/hdmiosd/usr/bin/hdmiosd 2>/dev/null || true; \
+	elif command -v patchelf >/dev/null 2>&1; then \
+		patchelf --remove-rpath debian/hdmiosd/usr/bin/hdmiosd 2>/dev/null || true; \
+	fi
+
+override_dh_shlibdeps:
+	dh_shlibdeps -- -l/usr/lib/$(DEB_HOST_MULTIARCH) --ignore-missing-info
